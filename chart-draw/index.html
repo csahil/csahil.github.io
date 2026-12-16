@@ -17,6 +17,7 @@ h1{margin:0 0 8px;font-size:28px;font-weight:normal;letter-spacing:-1px}
 button{border:1px solid #000;background:#fff;color:#000;font-family:monospace;font-size:14px;padding:5px 11px;cursor:pointer}
 button.active,button:hover{background:#000;color:#fff}
 #draw-canvas{display:block;width:100%;max-width:760px;height:360px;margin:10px auto;border:1px solid #000;background:#fff;touch-action:none;cursor:crosshair}
+.chart-examples{margin:4px 0 8px;font-size:14px}.chart-examples button{font-size:22px;padding:2px 8px;margin:0 2px;background:#fff}.chart-examples button:hover{background:#ddd}
 .chart-status{min-height:22px;margin:12px auto 18px;font-size:13px}
 .match-results{display:grid;grid-template-columns:repeat(auto-fit,minmax(255px,1fr));gap:10px;text-align:left}
 .match-results h2{grid-column:1/-1;margin:16px 0 0;font-size:15px;font-weight:normal;text-transform:uppercase}
@@ -190,7 +191,11 @@ button.active,button:hover{background:#000;color:#fff}
           '<div class="chart-actions">' +
             '<button id="match-btn">find matches</button>' +
             '<button id="clear-draw-btn">clear</button>' +
-            '<button id="demo-draw-btn">demo: up then down</button>' +
+          '</div>' +
+          '<div class="chart-examples">examples: ' +
+            '<button class="example-btn" data-shape="finger" aria-label="middle finger example">🖕</button>' +
+            '<button class="example-btn" data-shape="sock" aria-label="sock example">🧦</button>' +
+            '<button class="example-btn" data-shape="wave" aria-label="wave example">🌊</button>' +
           '</div>' +
           '<div id="chart-status" class="chart-status">data: S&amp;P 500-ish universe over 5y. matching is shape-normalized, not exact return matching.</div>' +
           '<div id="match-results" class="match-results"></div>' +
@@ -267,16 +272,54 @@ button.active,button:hover{background:#000;color:#fff}
       redraw();
     });
 
-    document.getElementById('demo-draw-btn').addEventListener('click', function () {
-      points = [];
-      for (var i = 0; i < 90; i++) {
-        var x = 50 + i * (canvas.width - 100) / 89;
-        var arc = i < 42 ? i / 42 : 1 - (i - 42) / 47;
-        var y = canvas.height - 65 - arc * 235 + Math.sin(i / 4) * 8;
-        points.push({ x: x, y: y });
-      }
-      redraw();
-    });
+    // crude outlines, as heights 0..1 across the canvas (left to right)
+    function bump(t, c, w, h) { var d = (t - c) / w; return Math.abs(d) >= 1 ? 0 : h * Math.sqrt(1 - d * d); }
+    var EXAMPLES = {
+      finger: function (t) {
+        // knuckles of three folded fingers with the middle one up
+        var base = t < 0.12 ? 0.08 + t * 1.2 : (t > 0.88 ? 0.08 + (1 - t) * 1.2 : 0.22);
+        var col = (t > 0.44 && t < 0.56) ? 0.9 : 0;
+        var tip = bump(t, 0.5, 0.06, 0.08);
+        var knuckles = bump(t, 0.3, 0.1, 0.12) + bump(t, 0.68, 0.08, 0.1) + bump(t, 0.82, 0.05, 0.06);
+        return Math.max(base + knuckles, col ? 0.82 + tip : 0, base);
+      },
+      sock: function (t) {
+        // tall leg on the left, heel, long foot, rounded toe
+        if (t < 0.36) return 0.9 - t * 0.12;
+        if (t < 0.46) { var u = (t - 0.36) / 0.1; return 0.857 - 0.5 * (1 - Math.cos(Math.PI * u)) / 2; }
+        if (t < 0.84) return 0.357 - (t - 0.46) * 0.05;
+        var v = (t - 0.84) / 0.16; return 0.05 + 0.29 * Math.sqrt(Math.max(0, 1 - v * v));
+      },
+      wave: function (t) {
+        // three swells, each bigger, slow rise and steep break
+        var sets = [[0.0, 0.3, 0.35], [0.3, 0.62, 0.6], [0.62, 0.97, 0.92]];
+        for (var k = 0; k < sets.length; k++) {
+          var a = sets[k][0], b = sets[k][1], h = sets[k][2];
+          if (t <= b || k === sets.length - 1) {
+            var u = Math.min(1, Math.max(0, (t - a) / (b - a)));
+            var crest = 0.8;
+            var y = u < crest ? Math.pow(u / crest, 2.4) : 1 - Math.pow((u - crest) / (1 - crest), 0.7);
+            return 0.1 + h * y;
+          }
+        }
+        return 0.1;
+      },
+    };
+
+    var exampleBtns = document.querySelectorAll('.example-btn');
+    for (var ei = 0; ei < exampleBtns.length; ei++) {
+      exampleBtns[ei].addEventListener('click', function () {
+        var f = EXAMPLES[this.getAttribute('data-shape')];
+        points = [];
+        var n = 160;
+        for (var i = 0; i < n; i++) {
+          var t = i / (n - 1);
+          points.push({ x: 40 + t * (canvas.width - 80), y: canvas.height - 30 - f(t) * (canvas.height - 60) });
+        }
+        redraw();
+        document.getElementById('match-btn').click();
+      });
+    }
 
     document.getElementById('match-btn').addEventListener('click', async function () {
       var status = document.getElementById('chart-status');
