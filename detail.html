@@ -99,7 +99,7 @@
         }
 
         document.title = '';
-        document.getElementById('title').textContent = item.title || 'Untitled';
+        document.getElementById('title').textContent = (item.title || 'Untitled') + (item.year ? ` (${item.year})` : '');
         document.getElementById('blurb').textContent = item.blurb || '';
 
         const pdfLinkEl = document.getElementById('pdf-link');

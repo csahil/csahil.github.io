@@ -18,7 +18,7 @@ function boxHTML(item, index) {
         <div class="company">${company}</div>
       </div>
     </div>
-    <p>${title}</p>
+    <p>${title}${item.year ? ` (${item.year})` : ''}</p>
   </div>`;
 }
 
