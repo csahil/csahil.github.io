@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>stock chart draw</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌎</text></svg>">
+<style>
+body{font-family:monospace;background:#eee;color:#000;margin:0}
+.chart-page{padding:40px 16px 48px}
+.chart-shell{width:min(920px,100%);margin:0 auto;text-align:center}
+.chart-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;font-size:14px}
+a{color:#000}
+h1{margin:0 0 8px;font-size:28px;font-weight:normal;letter-spacing:-1px}
+.chart-copy{max-width:640px;margin:0 auto 16px;font-size:14px;line-height:1.5}
+.chart-controls,.chart-actions{display:flex;justify-content:center;flex-wrap:wrap;gap:8px;margin:12px 0}
+button{border:1px solid #000;background:#fff;color:#000;font-family:monospace;font-size:14px;padding:5px 11px;cursor:pointer}
+button.active,button:hover{background:#000;color:#fff}
+#draw-canvas{display:block;width:100%;max-width:760px;height:360px;margin:10px auto;border:1px solid #000;background:#fff;touch-action:none;cursor:crosshair}
+.chart-status{min-height:22px;margin:12px auto 18px;font-size:13px}
+.match-results{display:grid;grid-template-columns:repeat(auto-fit,minmax(255px,1fr));gap:10px;text-align:left}
+.match-results h2{grid-column:1/-1;margin:16px 0 0;font-size:15px;font-weight:normal;text-transform:uppercase}
+.match-card{display:grid;grid-template-columns:34px 132px 1fr;gap:8px;align-items:center;padding:8px;border:1px solid #ccc;background:#fff;font-size:13px}
+.match-rank{font-weight:bold;text-align:center}
+.match-spark{width:130px;height:42px;background:#f6f6f6;border:1px solid #ddd}
+.match-spark polyline{fill:none;stroke:#000;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.match-current{display:inline-block;padding:0 4px;background:#000;color:#fff;font-size:11px}
+@media (max-width:640px){#draw-canvas{height:280px}.match-card{grid-template-columns:30px 104px 1fr;font-size:12px}.match-spark{width:102px}}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+(function () {
+  'use strict';
+  var app = document.getElementById('app');
+  function esc(str) {
+    const div = document.createElement('div');
+    div.textContent = str;
+    return div.innerHTML;
+  }
+  const STOCK_PERIODS = {
+    '1mo': { label: '1mo', days: 21 },
+    '3mo': { label: '3mo', days: 63 },
+    '6mo': { label: '6mo', days: 126 },
+    '1y': { label: '1y', days: 252 },
+    '3y': { label: '3y', days: 756 },
+    '5y': { label: '5y', days: 1260 },
+  };
+  let stockDataCache = null;
+
+  function mean(arr) {
+    return arr.reduce(function (a, b) { return a + b; }, 0) / Math.max(1, arr.length);
+  }
+  function normalizeShape(arr) {
+    var m = mean(arr);
+    var variance = mean(arr.map(function (v) { return Math.pow(v - m, 2); }));
+    var sd = Math.sqrt(variance) || 1;
+    return arr.map(function (v) { return (v - m) / sd; });
+  }
+
+  function interpolateAt(points, x) {
+    if (!points.length) return 0;
+    if (x <= points[0].x) return points[0].y;
+    if (x >= points[points.length - 1].x) return points[points.length - 1].y;
+    for (var i = 1; i < points.length; i++) {
+      if (points[i].x >= x) {
+        var a = points[i - 1];
+        var b = points[i];
+        var t = (x - a.x) / Math.max(0.0001, b.x - a.x);
+        return a.y + (b.y - a.y) * t;
+      }
+    }
+    return points[points.length - 1].y;
+  }
+
+  function resamplePointObjects(points, n) {
+    var sorted = points.slice().sort(function (a, b) { return a.x - b.x; });
+    var minX = sorted[0].x;
+    var maxX = sorted[sorted.length - 1].x;
+    if (maxX - minX < 10) return null;
+    var out = [];
+    for (var i = 0; i < n; i++) {
+      var x = minX + (maxX - minX) * i / (n - 1);
+      out.push(-interpolateAt(sorted, x));
+    }
+    return out;
+  }
+
+  function resampleArray(values, n) {
+    if (values.length < 2) return values.slice();
+    var out = [];
+    for (var i = 0; i < n; i++) {
+      var pos = (values.length - 1) * i / (n - 1);
+      var lo = Math.floor(pos);
+      var hi = Math.min(values.length - 1, lo + 1);
+      var t = pos - lo;
+      out.push(values[lo] + (values[hi] - values[lo]) * t);
+    }
+    return out;
+  }
+
+  function scoreShape(a, b) {
+    var mse = 0;
+    for (var i = 0; i < a.length; i++) mse += Math.pow(a[i] - b[i], 2);
+    mse /= a.length;
+    var endpointPenalty = Math.abs((a[a.length - 1] - a[0]) - (b[b.length - 1] - b[0])) * 0.08;
+    return mse + endpointPenalty;
+  }
+
+  function sparklineSvg(values) {
+    var w = 130;
+    var h = 42;
+    if (!values || values.length < 2) return '';
+    var mn = Math.min.apply(null, values);
+    var mx = Math.max.apply(null, values);
+    var span = mx - mn || 1;
+    var pts = values.map(function (v, i) {
+      var x = 2 + (w - 4) * i / (values.length - 1);
+      var y = h - 3 - ((v - mn) / span) * (h - 6);
+      return x.toFixed(1) + ',' + y.toFixed(1);
+    }).join(' ');
+    return '<svg class="match-spark" viewBox="0 0 ' + w + ' ' + h + '" aria-hidden="true"><polyline points="' + pts + '"></polyline></svg>';
+  }
+
+  async function loadStockData() {
+    if (stockDataCache) return stockDataCache;
+    var res = await fetch('prices.json?v=1');
+    if (!res.ok) throw new Error('Could not load stock data.');
+    stockDataCache = await res.json();
+    return stockDataCache;
+  }
+
+  function findStockMatches(data, targetShape, periodKey) {
+    var period = STOCK_PERIODS[periodKey] || STOCK_PERIODS['1y'];
+    var sampleCount = 64;
+    var results = [];
+    for (var si = 0; si < data.stocks.length; si++) {
+      var stock = data.stocks[si];
+      var closes = stock.c || [];
+      var dates = stock.d || [];
+      if (closes.length < period.days) continue;
+      var stride = Math.max(1, Math.floor(period.days / 32));
+      for (var end = period.days; end <= closes.length; end += stride) {
+        if (closes.length - end < stride && end !== closes.length) end = closes.length;
+        var start = end - period.days;
+        var windowCloses = closes.slice(start, end);
+        var logs = windowCloses.map(function (v) { return Math.log(v); });
+        var sampled = resampleArray(logs, sampleCount);
+        var norm = normalizeShape(sampled);
+        var score = scoreShape(targetShape, norm);
+        var ret = (windowCloses[windowCloses.length - 1] / windowCloses[0] - 1) * 100;
+        results.push({
+          ticker: stock.t,
+          score: score,
+          start: dates[start],
+          end: dates[end - 1],
+          ret: ret,
+          current: end === closes.length,
+          values: resampleArray(windowCloses, 48),
+        });
+      }
+    }
+    results.sort(function (a, b) { return a.score - b.score; });
+    var current = results.filter(function (r) { return r.current; }).slice(0, 10);
+    var seen = {};
+    var historic = [];
+    for (var i = 0; i < results.length && historic.length < 14; i++) {
+      var r = results[i];
+      if (r.current) continue;
+      var key = r.ticker + ':' + r.start;
+      if (seen[key]) continue;
+      seen[key] = true;
+      historic.push(r);
+    }
+    return { current: current, historic: historic };
+  }
+
+  function renderStockChartDraw() {
+    app.innerHTML =
+      '<div class="chart-page">' +
+        '<div class="chart-shell">' +
+          '<div class="chart-top"><a href="../">&larr; sahil chawla</a><span>stock chart draw</span></div>' +
+          '<h1>stock chart draw</h1>' +
+          '<p class="chart-copy">draw a crude price path, choose a period, then search historic and current S&amp;P 500 windows from the last 5y.</p>' +
+          '<div class="chart-controls" role="group" aria-label="chart period">' +
+            Object.keys(STOCK_PERIODS).map(function (k) { return '<button class="period-btn' + (k === '1y' ? ' active' : '') + '" data-period="' + k + '">' + STOCK_PERIODS[k].label + '</button>'; }).join('') +
+          '</div>' +
+          '<canvas id="draw-canvas" width="760" height="360" aria-label="draw stock chart"></canvas>' +
+          '<div class="chart-actions">' +
+            '<button id="match-btn">find matches</button>' +
+            '<button id="clear-draw-btn">clear</button>' +
+            '<button id="demo-draw-btn">demo: up then down</button>' +
+          '</div>' +
+          '<div id="chart-status" class="chart-status">data: S&amp;P 500-ish universe over 5y. matching is shape-normalized, not exact return matching.</div>' +
+          '<div id="match-results" class="match-results"></div>' +
+        '</div>' +
+      '</div>';
+
+    var canvas = document.getElementById('draw-canvas');
+    var ctx = canvas.getContext('2d');
+    var points = [];
+    var drawing = false;
+    var periodKey = '1y';
+
+    function canvasPoint(e) {
+      var rect = canvas.getBoundingClientRect();
+      var touch = e.touches && e.touches[0];
+      var clientX = touch ? touch.clientX : e.clientX;
+      var clientY = touch ? touch.clientY : e.clientY;
+      return { x: (clientX - rect.left) * canvas.width / rect.width, y: (clientY - rect.top) * canvas.height / rect.height };
+    }
+
+    function redraw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.strokeStyle = '#dddddd';
+      ctx.lineWidth = 1;
+      for (var gx = 0; gx <= canvas.width; gx += canvas.width / 6) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, canvas.height); ctx.stroke(); }
+      for (var gy = 0; gy <= canvas.height; gy += canvas.height / 4) { ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(canvas.width, gy); ctx.stroke(); }
+      ctx.strokeStyle = '#000000';
+      ctx.lineWidth = 4;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      for (var i = 0; i < points.length; i++) {
+        if (i === 0) ctx.moveTo(points[i].x, points[i].y); else ctx.lineTo(points[i].x, points[i].y);
+      }
+      ctx.stroke();
+      if (!points.length) {
+        ctx.fillStyle = '#888888';
+        ctx.font = '16px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('sketch a stock chart here', canvas.width / 2, canvas.height / 2);
+      }
+    }
+
+    function addPoint(e) {
+      e.preventDefault();
+      var p = canvasPoint(e);
+      var last = points[points.length - 1];
+      if (!last || Math.hypot(p.x - last.x, p.y - last.y) > 3) points.push(p);
+      redraw();
+    }
+
+    canvas.addEventListener('mousedown', function (e) { drawing = true; points = []; addPoint(e); });
+    canvas.addEventListener('mousemove', function (e) { if (drawing) addPoint(e); });
+    window.addEventListener('mouseup', function () { drawing = false; });
+    canvas.addEventListener('touchstart', function (e) { drawing = true; points = []; addPoint(e); }, { passive: false });
+    canvas.addEventListener('touchmove', function (e) { if (drawing) addPoint(e); }, { passive: false });
+    window.addEventListener('touchend', function () { drawing = false; });
+
+    var periodBtns = document.querySelectorAll('.period-btn');
+    for (var i = 0; i < periodBtns.length; i++) {
+      periodBtns[i].addEventListener('click', function () {
+        periodKey = this.getAttribute('data-period');
+        for (var j = 0; j < periodBtns.length; j++) periodBtns[j].classList.remove('active');
+        this.classList.add('active');
+      });
+    }
+
+    document.getElementById('clear-draw-btn').addEventListener('click', function () {
+      points = [];
+      document.getElementById('match-results').innerHTML = '';
+      document.getElementById('chart-status').textContent = 'draw a shape, then find matches.';
+      redraw();
+    });
+
+    document.getElementById('demo-draw-btn').addEventListener('click', function () {
+      points = [];
+      for (var i = 0; i < 90; i++) {
+        var x = 50 + i * (canvas.width - 100) / 89;
+        var arc = i < 42 ? i / 42 : 1 - (i - 42) / 47;
+        var y = canvas.height - 65 - arc * 235 + Math.sin(i / 4) * 8;
+        points.push({ x: x, y: y });
+      }
+      redraw();
+    });
+
+    document.getElementById('match-btn').addEventListener('click', async function () {
+      var status = document.getElementById('chart-status');
+      var resultsEl = document.getElementById('match-results');
+      var drawn = resamplePointObjects(points, 64);
+      if (!drawn) {
+        status.textContent = 'draw left-to-right across the chart first.';
+        return;
+      }
+      var target = normalizeShape(drawn);
+      status.textContent = 'loading S&P 500 5y history and scoring windows...';
+      resultsEl.innerHTML = '';
+      try {
+        var data = await loadStockData();
+        var matches = findStockMatches(data, target, periodKey);
+        status.textContent = 'searched ' + data.count + ' S&P 500 names over 5y. showing closest current and historic ' + STOCK_PERIODS[periodKey].label + ' windows.';
+        function cards(items) {
+          return items.map(function (m, idx) {
+            return '<div class="match-card">' +
+              '<div class="match-rank">#' + (idx + 1) + '</div>' +
+              sparklineSvg(m.values) +
+              '<div class="match-body"><strong>' + esc(m.ticker) + '</strong> ' + (m.current ? '<span class="match-current">current</span>' : '<span>historic</span>') + '<br>' +
+              '<span>' + esc(m.start) + ' → ' + esc(m.end) + '</span><br>' +
+              '<span>return ' + (m.ret >= 0 ? '+' : '') + m.ret.toFixed(1) + '% · distance ' + m.score.toFixed(2) + '</span></div>' +
+            '</div>';
+          }).join('');
+        }
+        resultsEl.innerHTML =
+          '<h2>closest current patterns</h2>' + cards(matches.current) +
+          '<h2>closest historic patterns</h2>' + cards(matches.historic);
+      } catch (err) {
+        status.textContent = err.message || 'match failed';
+      }
+    });
+
+    redraw();
+  }
+  renderStockChartDraw();
+})();
+</script>
+</body>
+</html>
